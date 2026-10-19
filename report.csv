@@ -1,0 +1,9 @@
+metric,value,unit,status
+sample_rate,44100,Hz,
+duration,5.000,s,
+peak_dbfs,-1.00,dBFS,
+rms_dbfs,-4.02,dBFS,
+crest_factor,3.02,dB,
+ceiling_db,-0.30,dBTP,
+isp_error_db,-0.700,dB,PASS
+thd_n_db,-76.18,dB,WARN

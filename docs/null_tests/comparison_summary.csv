@@ -1,0 +1,16 @@
+competitor,test_id,null_depth_db,shift_ms,rms_null_db,peak_null_db,passed
+Voxengo Elephant,T1_sine,149.988,-5.011,-162.309,-153.654,PASS
+Sonnox Oxford Limiter v2,T1_sine,67.499,-5.011,-78.811,-45.187,PASS
+FabFilter Pro-L 2,T1_sine,104.334,-5.011,-116.655,-73.555,PASS
+Voxengo Elephant,T2_sweep,149.385,-5.011,-161.706,-151.889,PASS
+Sonnox Oxford Limiter v2,T2_sweep,53.455,-5.011,-64.768,-45.174,FAIL
+FabFilter Pro-L 2,T2_sweep,88.312,-5.011,-100.633,-85.628,PASS
+Voxengo Elephant,T3_pink,74.902,-5.011,-93.223,-46.460,PASS
+Sonnox Oxford Limiter v2,T3_pink,27.099,-5.011,-44.423,-22.847,FAIL
+FabFilter Pro-L 2,T3_pink,31.839,-5.011,-50.173,-37.089,FAIL
+Voxengo Elephant,T4_onset,149.174,-504.830,-157.001,-149.177,PASS
+Sonnox Oxford Limiter v2,T4_onset,50.8,-504.830,-57.939,-37.164,FAIL
+FabFilter Pro-L 2,T4_onset,14.395,-414.830,-22.223,-6.318,FAIL
+Voxengo Elephant,T9_bs1770,87.674,-5.011,-94.700,-71.078,PASS
+Sonnox Oxford Limiter v2,T9_bs1770,44.044,-5.011,-51.356,-26.918,FAIL
+FabFilter Pro-L 2,T9_bs1770,98.529,-5.011,-105.350,-68.081,PASS

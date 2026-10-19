@@ -1,0 +1,444 @@
+/* ─── Design tokens ──────────────────────────────────────────────────────── */
+:root {
+  --bg-darkest:   #141416;
+  --bg-dark:      #1C1C1F;
+  --bg-mid:       #26262A;
+  --bg-light:     #323238;
+  --border-subtle:#3A3A42;
+  --border-active:#5A5A6A;
+  --accent:       #4A9EFF;
+  --accent-dim:   rgba(74,158,255,.18);
+  --accent-glow:  rgba(74,158,255,.06);
+  --gr-low:       #00C864;
+  --gr-mid:       #FFA500;
+  --gr-high:      #FF3232;
+  --text-primary: #E8E8EE;
+  --text-secondary:#888899;
+  --text-dim:     #555566;
+  --font:         system-ui, -apple-system, 'Segoe UI', 'Helvetica Neue', sans-serif;
+  --font-mono:    'SF Mono', 'Cascadia Code', 'Consolas', 'Liberation Mono', monospace;
+}
+
+/* ─── Reset ──────────────────────────────────────────────────────────────── */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-darkest);
+  color: var(--text-primary);
+  font-family: var(--font);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+/* ─── Plugin root ─────────────────────────────────────────────────────────── */
+.plugin-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-darkest);
+}
+
+/* ─── Header ──────────────────────────────────────────────────────────────── */
+.header {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  min-height: 36px;
+  background: var(--bg-dark);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 10px;
+  gap: 8px;
+}
+
+.header-name {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .12em;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.header-spacer { flex: 1 }
+
+.header-modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.size-buttons {
+  display: flex;
+  gap: 3px;
+  margin-left: 8px;
+}
+
+.size-btn {
+  width: 22px;
+  height: 20px;
+  background: var(--bg-mid);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all .12s;
+}
+.size-btn:hover { border-color: var(--accent); color: var(--accent); }
+.size-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+
+/* ─── Main area ───────────────────────────────────────────────────────────── */
+.main-row {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* ─── Spectrum panel ─────────────────────────────────────────────────────── */
+.spectrum-panel {
+  flex: 0 0 560px;
+  position: relative;
+  background: var(--bg-darkest);
+  border-right: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.spectrum-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* ─── Controls panel ─────────────────────────────────────────────────────── */
+.controls-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-dark);
+  padding: 8px 10px 6px;
+  gap: 4px;
+}
+
+.knob-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.knob-cell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+/* ─── Knob ────────────────────────────────────────────────────────────────── */
+.knob-wrap {
+  position: relative;
+  cursor: ns-resize;
+}
+
+.knob-label {
+  font-size: 9px;
+  letter-spacing: .06em;
+  color: var(--text-secondary);
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.knob-value {
+  position: absolute;
+  bottom: -18px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-mid);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 10;
+}
+
+/* ─── Segmented control ──────────────────────────────────────────────────── */
+.seg-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.seg-label {
+  font-size: 9px;
+  letter-spacing: .06em;
+  color: var(--text-dim);
+  text-transform: uppercase;
+}
+
+.seg-control {
+  display: flex;
+  height: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.seg-btn {
+  flex: 1;
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font);
+  font-size: 9px;
+  cursor: pointer;
+  transition: all .1s;
+  padding: 0 2px;
+  text-align: center;
+}
+.seg-btn:last-child { border-right: none; }
+.seg-btn:hover { background: var(--accent-dim); color: var(--text-primary); }
+.seg-btn.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border-bottom: 1px solid var(--accent);
+}
+
+/* ─── Meter bar ───────────────────────────────────────────────────────────── */
+.meter-bar {
+  display: flex;
+  height: 110px;
+  min-height: 110px;
+  background: var(--bg-dark);
+  align-items: stretch;
+  padding: 6px 8px;
+  gap: 6px;
+}
+
+/* GR / TP vertical bar meters */
+.vbar-group {
+  display: flex;
+  gap: 3px;
+  align-items: flex-end;
+  flex-direction: column;
+}
+
+.vbar-pair {
+  display: flex;
+  gap: 3px;
+  align-items: flex-end;
+}
+
+.vbar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 24px;
+}
+
+.vbar-track {
+  width: 8px;
+  height: 72px;
+  background: var(--bg-mid);
+  border-radius: 2px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column-reverse;
+  position: relative;
+}
+
+.vbar-fill {
+  width: 100%;
+  transition: height .05s linear;
+  border-radius: 2px 2px 0 0;
+}
+
+.vbar-label {
+  font-size: 8px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.vbar-value {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  color: var(--text-secondary);
+}
+
+/* LUFS display */
+.lufs-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.lufs-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.lufs-cell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.lufs-label {
+  font-size: 8px;
+  color: var(--text-dim);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.lufs-value-large {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 300;
+  color: var(--text-primary);
+  letter-spacing: -.02em;
+  line-height: 1;
+}
+
+.lufs-value-small {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1;
+}
+
+.lufs-unit {
+  font-size: 8px;
+  color: var(--text-dim);
+}
+
+.lufs-bar-track {
+  width: 100%;
+  height: 3px;
+  background: var(--bg-mid);
+  border-radius: 2px;
+  margin-top: 3px;
+  overflow: hidden;
+}
+
+.lufs-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: width .1s linear;
+}
+
+/* Correlation meter */
+.corr-section {
+  width: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.corr-label {
+  font-size: 8px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+}
+
+.corr-track {
+  width: 48px;
+  height: 6px;
+  background: var(--bg-mid);
+  border-radius: 3px;
+  overflow: hidden;
+  position: relative;
+}
+
+.corr-center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 1px;
+  height: 100%;
+  background: var(--border-active);
+}
+
+.corr-fill {
+  position: absolute;
+  height: 100%;
+  background: var(--accent);
+  top: 0;
+  border-radius: 3px;
+  transition: all .1s linear;
+}
+
+.corr-value {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-secondary);
+}
+
+/* ─── Divider ─────────────────────────────────────────────────────────────── */
+.divider-v {
+  width: 1px;
+  background: var(--border-subtle);
+  align-self: stretch;
+}
+
+/* ─── Spectrum overlay labels ─────────────────────────────────────────────── */
+.spectrum-labels {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+.spectrum-freq-label {
+  position: absolute;
+  bottom: 4px;
+  font-size: 8px;
+  color: var(--text-dim);
+  transform: translateX(-50%);
+}
+
+.spectrum-db-label {
+  position: absolute;
+  right: 4px;
+  font-size: 8px;
+  color: var(--text-dim);
+  transform: translateY(50%);
+}
+
+.gr-label {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  font-size: 9px;
+  color: var(--accent);
+  letter-spacing: .08em;
+}

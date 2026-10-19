@@ -1,0 +1,84 @@
+[package]
+name = "hybrid-limiter"
+version = "0.1.0"
+edition = "2021"
+description = "Professional-grade mastering limiter with multiple character modes and mastering-grade metering"
+license = "MIT"
+authors = ["David"]
+
+[lib]
+# Both cdylib (for DAW plugin) and lib (for cargo test / integration tests)
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "limiter_render"
+path = "src/bin/limiter_render.rs"
+
+[[bin]]
+name = "measure"
+path = "src/bin/measure.rs"
+
+[[bin]]
+name = "standalone"
+path = "src/bin/standalone.rs"
+
+[[bench]]
+name = "dsp_bench"
+harness = false
+
+[dependencies]
+# nih-plug: the audio plugin framework.
+# assert_process_allocs: panics in debug builds if heap allocation occurs on
+# the audio thread — non-negotiable for real-time safety verification.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs", "standalone"] }
+
+# Cross-platform WebView (WebView2 on Windows, WKWebView on macOS).
+# The UI is a React/TypeScript app embedded in a wry WebView child window.
+# License: Apache-2.0 OR MIT.
+wry = "0.38"
+
+# Serialisation for the JSON IPC channel between Rust and the WebView.
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Lock-free triple-buffer for spectrum/GR data from audio thread to UI.
+# License: MIT.
+triple_buffer = "8.1"
+
+# Fixed-capacity collections for stack-like storage without allocation.
+arrayvec = "0.7"
+
+# Lock-free MPSC channel for communicating metering data from audio thread to UI.
+crossbeam-channel = "0.5"
+
+# FFT used by the spectral character mode (Phase 2+) and metering.
+realfft = "3.3"
+rustfft = "6.2"
+
+# WAV file reading/writing for the CLI render and measure tools.
+hound = "3.5"
+
+[dev-dependencies]
+# Criterion for micro-benchmarks with HTML reports.
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[profile.release]
+# Full optimization for production plugin builds.
+opt-level = 3
+lto = "thin"
+debug = false
+panic = "abort"
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
+
+# Criterion requires panic = "unwind" (the default) to catch benchmark panics.
+# The bench profile inherits release optimisations but re-enables unwinding.
+[profile.bench]
+inherits = "release"
+panic = "unwind"
+
+[profile.dev]
+# Slightly optimized debug builds so the plugin is playable during development.
+opt-level = 1

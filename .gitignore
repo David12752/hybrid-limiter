@@ -1,0 +1,47 @@
+# Rust build artefacts
+/target/
+Cargo.lock
+
+# Generated coefficient file (regenerate via `python execution/generate_filters.py`)
+# Note: filter_coefficients.rs IS committed because regeneration requires scipy.
+# Uncomment the line below only if you want to force regeneration on every clone.
+# src/dsp/filter_coefficients.rs
+
+# 3-layer architecture: intermediates only — deliverables live in cloud
+.tmp/*
+!.tmp/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+
+# Benchmark artefacts
+criterion/
+
+# Environment (API keys, tokens — never commit)
+.env
+
+# Publish safety (added when preparing the public release)
+.env
+.env.*
+!.env.example
+*.bak*
+*.pfx
+*.pem
+*.key
+*.p12
+node_modules/
+target/

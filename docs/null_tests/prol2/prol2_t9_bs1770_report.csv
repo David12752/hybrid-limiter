@@ -1,0 +1,9 @@
+metric,value,unit,status
+shift_samples,-221,samples,
+shift_ms,-5.011,ms,
+level_offset_db,2.811,dB,
+rms_ref_db,-6.821,dBFS,
+peak_ref_db,-3.810,dBFS,
+rms_null_db,-105.350,dBFS,
+peak_null_db,-68.081,dBFS,
+null_depth_db,98.529,dB,PASS

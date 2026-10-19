@@ -1,0 +1,1568 @@
+# Hybrid Mastering Limiter — Master Implementation Prompt
+
+## ⚠ Context & How To Use This Prompt
+
+This is a **multi-phase implementation prompt** for building a professional mastering limiter plugin in Rust using the nih-plug framework. The target quality level is **industry standard** — comparable to FabFilter Pro-L 2, iZotope Ozone Maximizer, and DMG Limitless.
+
+**How to run this prompt:**
+- **With Claude Code (recommended):** Feed the entire document, then execute phases sequentially. Claude Code will work autonomously on each phase.
+- **With VS Code + Copilot Agent:** Feed the Context + target phase. Copilot will work on that phase.
+- **With inline Copilot:** Use the code structure as a roadmap, implement manually with Copilot suggestions.
+
+**Critical rule for Claude Code:** After completing each phase, **STOP** and produce a phase completion report. Do not proceed to the next phase until the user explicitly approves. This is called a "gate review" and is non-negotiable.
+
+---
+
+## 🎯 Project Context
+
+### Who is this for
+The developer is **David**, a professional mastering engineer and music educator based in Israel with 20+ years of audio experience. He has deep DSP knowledge, has worked in Rust/WASM (HyperSynth synthesizer project), and understands both the music and the math. Communication may be in Hebrew or English — **code comments and documentation must be in English**, but the developer thinks in Hebrew.
+
+### What is being built
+A **professional-grade, true-peak-accurate mastering limiter** with multiple character modes, parallel detector architecture, and mastering-engineer-grade metering. This is NOT a quick utility plugin — it is intended to compete with products that took teams years to build.
+
+### Quality bar
+- **Audio quality**: THD+N below -90dB under normal operation, true-peak accuracy within 0.1dB of ITU-R BS.1770-4 reference
+- **Performance**: Real-time safe, zero allocations on audio thread, SIMD where applicable, runs multiple instances on a mastering session without issue
+- **Code quality**: Production-ready, not "research code". Every module documented. Every algorithm has a citation or clear derivation.
+
+### Non-goals for V1
+- No GUI (will be done in V2 with nih_plug_vizia)
+- No multiband mode (will be V3)
+- No preset browser
+- No MIDI control
+- No sidechain input
+
+V1 focuses entirely on making a reference-quality DSP engine with excellent metering accessible via host parameters.
+
+---
+
+## 📐 Architecture Specification
+
+The plugin must implement this complete signal flow:
+
+```
+Input 
+  ↓
+[Input Conditioning] DC removal, optional M/S matrix
+  ↓
+[Pre-Gain Stage] User drive control
+  ↓
+[Upsampler] Polyphase FIR, adaptive or user-selected ratio
+  ↓
+[Character Stage] Selectable waveshaping with ADAA (parallel or serial mode)
+  ↓
+[Detector Pre-Emphasis] Psychoacoustic tilt — DETECTOR PATH ONLY
+  ↓
+[Dual Path Split]
+  ├─ SIDECHAIN PATH (32x oversampled) → True Peak Detection
+  └─ AUDIO PATH (8x or user-selected) → Lookahead Buffer
+  ↓
+[Event Classifier] Transient vs sustained, spectral stress, LF dominance
+  ↓
+[Parallel Detector Bank] Fast / Medium / Slow / Adaptive envelope followers
+  ↓
+[Gain Computer] Style-specific algorithm (Transparent / Punchy / Aggressive / Safe)
+  ↓
+[Dual Stereo Linker] Separate transient-link and release-link coefficients
+  ↓
+[Gain Application]
+  ↓
+[Downsampler] Matching FIR, inverse of upsampler
+  ↓
+[Ceiling Safety] Final brickwall check at target sample rate
+  ↓
+[Dither Stage] TPDF + optional noise shaping (bypassable)
+  ↓
+Output
+
+[Parallel outputs for metering: GR trace, LUFS-I/S/M, LRA, TP, correlation, spectrum]
+[Audition modes: Normal / Delta / Unity Gain / Bypass]
+```
+
+### Module Breakdown
+
+Each module is a separate Rust file under `src/dsp/`:
+
+| Module | Responsibility | Key algorithms |
+|--------|---------------|----------------|
+| `oversampler.rs` | Up/down sampling with polyphase FIR | Kaiser-windowed FIR, 120dB stopband, SIMD where possible |
+| `character.rs` | Waveshaping with ADAA | Transparent/Analog/Tape modes, Parker-Zavalishin ADAA |
+| `lookahead.rs` | Signal delay + O(1) peak tracking | Monotonic deque for peak, circular buffer for audio |
+| `detectors.rs` | Parallel envelope followers | Fast/Medium/Slow/Adaptive, `min()` gain combiner |
+| `classifier.rs` | Event classification | Crest factor, spectral centroid, LF dominance, transient density |
+| `gain_computer.rs` | Style-dependent GR curves | 4 algorithms: Transparent, Punchy, Aggressive, Safe |
+| `stereo_link.rs` | Dual-stage stereo linking | Separate transient and release linking, correlation tracking |
+| `true_peak.rs` | ITU-R BS.1770-4 compliant TP detection | 4x oversampled sidechain path |
+| `pre_emphasis.rs` | Detector-path psychoacoustic filter | Fletcher-Munson approximation, RLC shelf |
+| `dither.rs` | TPDF + noise shaping | POW-r style 9th-order shaper, bypassable |
+| `metering.rs` | All metering computations | LUFS per BS.1770, TP, LRA, correlation, crest |
+| `routing.rs` | Normal/Delta/Unity/Bypass modes | Signal routing for audition |
+| `utils.rs` | Shared helpers | dB conversions, constants, math helpers |
+
+---
+
+## 🔬 Detailed Algorithm Specifications
+
+### 1. Oversampler (`oversampler.rs`)
+
+**Design**: Polyphase FIR with user-selectable ratio (1x, 2x, 4x, 8x, 16x, 32x) AND an "Adaptive" mode.
+
+**Adaptive logic**:
+```
+IF host_sample_rate <= 48kHz:
+    IF character_amount > 0.5: 16x
+    ELSE: 8x
+IF host_sample_rate <= 96kHz:
+    IF character_amount > 0.5: 8x
+    ELSE: 4x
+IF host_sample_rate <= 192kHz:
+    2x (or 4x if character > 0.7)
+IF host_sample_rate > 192kHz:
+    1x (pass-through)
+```
+
+**Selective Oversampling (critical)**:
+- **Audio path** uses the user-selected/adaptive rate
+- **Sidechain (detection) path** uses **at minimum 4x** regardless of audio path setting
+- This allows true-peak detection accuracy even when user wants low-CPU audio processing
+
+**Filter design requirements**:
+- Generate Kaiser-windowed coefficients OFFLINE (via Python script, see Phase 1)
+- Store as const arrays embedded in the source
+- Filter length minimum: 128 taps for 4x, 256 taps for 8x, 512 for 16x+
+- Stopband: ≥ 120dB attenuation
+- Passband ripple: < 0.001 dB
+- Transition band: narrow — ends at 0.95 × Nyquist_original
+
+**Implementation**:
+- Use true polyphase decomposition (not zero-stuff + filter)
+- Pre-allocate ALL buffers at `initialize()` time
+- Zero allocations in `process()`
+- Linear phase (FIR is inherently linear phase, but this must be preserved through decimation)
+
+**API**:
+```rust
+pub struct Oversampler {
+    // must support changing ratio without re-allocating
+}
+
+impl Oversampler {
+    pub fn new(max_ratio: u32, max_block_size: usize) -> Self;
+    pub fn set_ratio(&mut self, ratio: u32);  // no allocation!
+    pub fn upsample(&mut self, input: &[f32], output: &mut [f32]);  // block-based
+    pub fn downsample(&mut self, input: &[f32], output: &mut [f32]);
+    pub fn latency_samples(&self) -> u32;
+}
+```
+
+### 2. Character Stage (`character.rs`)
+
+**Three modes, all with ADAA**:
+
+#### Mode A: Transparent
+Minimal harmonic addition. Uses `f(x) = tanh(k*x) / tanh(k)` with `k = 1.5`.
+ADAA: 
+```
+F(x) = log(cosh(k*x)) / (k * tanh(k))
+y[n] = (F(x[n]) - F(x[n-1])) / (x[n] - x[n-1])
+```
+Fallback to direct evaluation when `|x[n] - x[n-1]| < 1e-5`.
+
+#### Mode B: Analog Console
+Asymmetric waveshaping — different `k` for positive vs negative.
+`k_pos = 2.5`, `k_neg = 2.0` (≈15% asymmetry creates 2nd order harmonics).
+Reference: Chowning & Bristow-Johnson on asymmetric distortion.
+
+#### Mode C: Tape Saturation
+Simplified Jiles-Atherton:
+```
+excited = x[n] + alpha * y[n-1]
+y[n] = tanh(k * excited) / tanh(k)
+```
+`k = 2.0`, `alpha = 0.3`. Creates hysteresis-like behavior and HF rolloff.
+
+#### Mode D: Spectral (INNOVATIVE — Phase 4)
+FFT-based clipping: break signal into 4096-sample windows with 75% overlap, apply soft clip in frequency domain on magnitudes, reconstruct. This distributes distortion artifacts spectrally instead of concentrating in harmonic series.
+
+**Serial vs Parallel blending**:
+Character stage must support BOTH:
+- **Serial** (default): `output = shaped(input)`
+- **Parallel**: `output = (1-mix) * input + mix * shaped(input)` with phase-coherent mixing
+
+User-controlled via `character_routing` parameter.
+
+### 3. Lookahead Buffer (`lookahead.rs`)
+
+**Requirements**:
+- Circular buffer for audio (pre-allocated to max lookahead)
+- **O(1) peak query** via monotonic deque (already in existing code — verify correct)
+- Supports lookahead in range 0.5ms to 10ms
+- Must report latency correctly to host
+
+**Critical**: When lookahead changes at runtime, DO NOT re-allocate. The buffer is sized to max, and the read pointer adjusts.
+
+### 4. Parallel Detector Bank (`detectors.rs`)
+
+**Four parallel envelope followers**, each outputs a gain multiplier (0.0 to 1.0):
+
+| Detector | Attack | Release | Purpose |
+|----------|--------|---------|---------|
+| Fast | 0.01ms | 1ms | Catches individual transients |
+| Medium | 0.05ms | 50ms | Body of sustained material |
+| Slow | 0.5ms | 500ms | Long sustained content |
+| Adaptive | 0.01ms | varies | Crest-factor-controlled release |
+
+**Combiner**: `final_gain = min(fast, medium, slow, adaptive)` → most aggressive reduction wins.
+
+**Release modes** (user-selectable):
+- `Manual`: single envelope, user controls release time
+- `Adaptive`: single envelope with crest-factor-based release adaptation
+- `MultiStage`: all 4 detectors in parallel (default)
+
+**Adaptive release math**:
+```
+crest_factor_db = 20 * log10(peak_follower / rms_follower)
+crest_normalized = clamp((crest_factor_db - 13.0) / 10.0, -1.5, 1.5)
+release_multiplier = 2^(-crest_normalized)
+actual_release_ms = clamp(base_release_ms * release_multiplier, 1.0, 2000.0)
+```
+
+### 5. Event Classifier (`classifier.rs`) — **NEW IN V1**
+
+A separate DSP block that classifies audio events and outputs classification flags used by the gain computer.
+
+**Outputs per sample**:
+```rust
+pub struct EventClassification {
+    pub transient_probability: f32,   // 0.0 to 1.0
+    pub lf_dominance: f32,             // 0.0 (HF dominant) to 1.0 (LF dominant)
+    pub spectral_stress: f32,          // 0.0 (balanced) to 1.0 (narrow peak)
+    pub sustained_probability: f32,    // opposite of transient
+    pub crest_factor_db: f32,
+}
+```
+
+**Algorithms**:
+- **Transient detection**: Ratio of short-term energy (5ms) vs medium-term (50ms). Ratio > 3 → likely transient.
+- **LF dominance**: Energy in band [20Hz, 200Hz] vs total energy. Use lightweight biquad crossover, not FFT.
+- **Spectral stress**: Spectral centroid deviation from running average. Sudden shifts = stress.
+- **Crest factor**: peak / RMS over 20ms window.
+
+**Critical**: This block runs at the **oversampled rate's detector path** — not the audio path — to keep CPU down.
+
+### 6. Gain Computer (`gain_computer.rs`) — **NEW IN V1**
+
+Multiple algorithms, selectable via Style parameter:
+
+#### Style: Transparent
+Straight-through: pass through the minimum GR from detector bank.
+For critical mastering. No surprise behavior.
+
+#### Style: Punchy  
+Apply transient **protection**: when `transient_probability > 0.7`, add 2ms of "release hold" before releasing. Preserves snap.
+Behavior: GR attack is normal, but release is delayed for 2ms after a transient event.
+
+#### Style: Aggressive
+Allows slightly higher peak overshoot in exchange for lower average GR.
+Behavior: threshold effectively raised by `1dB * (1 - transient_probability)` — so sustained material is limited harder, transients slip through slightly more.
+
+#### Style: Safe
+Extra conservative. 
+Behavior: 
+- Attack always immediate
+- Release bounded to minimum 20ms  
+- Low-pass filter on GR curve (200Hz) to eliminate any possible zipper noise
+- ISP guard: targets 2dB below user ceiling, guarantees no overshoot
+
+**API**:
+```rust
+pub enum GainStyle { Transparent, Punchy, Aggressive, Safe }
+
+pub struct GainComputer {
+    style: GainStyle,
+    // per-style state
+}
+
+impl GainComputer {
+    pub fn process(
+        &mut self,
+        detector_gain: f32,
+        classification: &EventClassification,
+        threshold: f32,
+        ceiling: f32,
+    ) -> f32;
+}
+```
+
+### 7. Dual-Stage Stereo Linker (`stereo_link.rs`) — **NEW IN V1**
+
+**Two separate linking parameters**:
+- `transient_link`: how much to link GR during fast attack events (0.0 to 1.0)
+- `release_link`: how much to link GR during release tails (0.0 to 1.0)
+
+**Logic per sample**:
+```rust
+// We know the transient probability from the classifier
+let link_amount = transient_link * transient_prob 
+                + release_link * (1.0 - transient_prob);
+
+// Linked gain = minimum (most reduction)
+let linked_gain = l_gain.min(r_gain);
+
+// Per-channel blend
+let l_out = l_gain * (1.0 - link_amount) + linked_gain * link_amount;
+let r_out = r_gain * (1.0 - link_amount) + linked_gain * link_amount;
+```
+
+This is the FabFilter Pro-L 2 approach: tight link on transients preserves center image stability, loose link on release tails allows each channel its natural recovery.
+
+### 8. True Peak Detector (`true_peak.rs`)
+
+**ITU-R BS.1770-4 compliant**:
+1. Upsample input by 4x minimum (use separate, dedicated oversampler for sidechain)
+2. Take `max(|x[n]|)` over processing window
+3. Report as dBTP
+
+**The sidechain oversampler is ALWAYS active at 4x minimum**, even when audio-path oversampling is 1x. This is the "selective oversampling" principle.
+
+### 9. Pre-Emphasis (`pre_emphasis.rs`)
+
+Filter applied ONLY to detector path (never to signal path).
+
+**Response**: Emphasizes 2-5kHz region (Fletcher-Munson peak sensitivity).
+Implementation: 2nd order RLC shelf with ~6dB emphasis centered at 3kHz.
+
+**Why**: A peak at 3kHz is perceptually louder than same amplitude at 100Hz. We want the limiter to react "musically", i.e., based on perceived loudness, not raw amplitude.
+
+### 10. Dither & Noise Shaping (`dither.rs`)
+
+**TPDF dither**: 
+- Two uncorrelated PRNGs summed  
+- Amplitude: 2 LSBs peak-to-peak at target bit depth
+
+**Noise shaper**:
+- 9th-order shaper based on published POW-r or Lipshitz/Vanderkooy filter coefficients
+- Store coefficients as const arrays
+- Bypassable (some users in 32-bit float DAWs don't want any dither)
+
+**Modes**:
+- `Off`: pass through
+- `TPDF`: just TPDF dither, no shaping
+- `TPDF + NS9`: TPDF + 9th-order noise shaping
+- `Auto`: `Off` if sample format is float32+, `TPDF + NS9` for int16/24
+
+### 11. Metering (`metering.rs`)
+
+**Full mastering-grade metering package**:
+- **LUFS-I** (integrated, full session)
+- **LUFS-S** (short-term, 3s window)
+- **LUFS-M** (momentary, 400ms window)  
+- **LRA** (loudness range)
+- **TP** (true peak)
+- **Sample peak**
+- **Correlation** (L/R correlation, -1 to +1)
+- **Crest factor**
+- **GR trace** (time history, for UI visualization)
+
+**All per BS.1770-4 specification**. No shortcuts.
+
+Make the metering values available via thread-safe atomics so UI (future V2) can read without blocking audio thread.
+
+### 12. Routing & Audition Modes (`routing.rs`) — **NEW IN V1**
+
+User-selectable routing:
+
+#### Normal
+Standard: `output = limited(input)`
+
+#### Delta
+Outputs ONLY what the limiter removed.
+`output = input - limited(input)` (compensated for latency)
+Critical workflow tool: mastering engineers use this to HEAR what the limiter is doing.
+
+#### Unity Gain
+Outputs limited signal, but with output gain matched to match input loudness (so the limiter doesn't sound "louder" just because of makeup gain).
+Logic: measure LUFS-M in and LUFS-M out, apply gain to match.
+Allows honest A/B against bypass.
+
+#### Bypass
+Straight wire, but **latency-matched** to limiter path (so switching doesn't cause clicks in DAW).
+
+---
+
+## 📋 Phase Breakdown (Non-Negotiable Order)
+
+Claude Code **must** complete phases in this order. After each phase, produce a completion report and WAIT for user approval.
+
+---
+
+### PHASE 0: Project Setup & Infrastructure (2-3 hours for Claude Code)
+
+**Goal**: Set up the project skeleton with ALL infrastructure. NO DSP code yet.
+
+**Deliverables**:
+1. `Cargo.toml` with all dependencies (nih-plug, nih_plug_vizia placeholder, realfft, rustfft, atomic_float, crossbeam)
+2. Directory structure per architecture above
+3. `lib.rs` with plugin boilerplate (all parameters defined but not implemented)
+4. `tests/` directory with:
+   - `tests/common/mod.rs` — test fixtures (sine sweep generator, impulse generator, etc.)
+   - Test harness setup
+5. `benches/` directory with criterion.rs benchmark skeleton
+6. **Python coefficient generation script**: `scripts/generate_filters.py` that outputs Rust const arrays for:
+   - Kaiser-windowed low-pass filters for 2x/4x/8x/16x/32x oversampling
+   - POW-r-style noise shaping coefficients
+   - Pre-emphasis filter coefficients
+   - All output to `src/dsp/filter_coefficients.rs`
+7. `README.md` with build instructions
+8. `CONTRIBUTING.md` with code style rules:
+   - English comments only (no Hebrew in code)
+   - Doc comments on every public item
+   - Unit tests for every DSP algorithm
+   - No `unwrap()` in production code paths
+   - No allocations in `process()`
+9. `.github/workflows/ci.yml` with build + test automation
+10. `CHANGELOG.md` initialized
+
+**Phase 0 gate criteria**:
+- [ ] `cargo check` passes
+- [ ] `cargo test` runs (no tests yet, but no failures)
+- [ ] `cargo clippy` passes with zero warnings
+- [ ] Python filter generation script produces valid Rust file
+- [ ] Plugin registers with VST3 test host (even if silent)
+
+**Phase 0 completion report format**:
+```markdown
+## Phase 0 Complete
+- Files created: [list]
+- Build status: ✅ / ❌
+- Next phase ready: YES / NO (explain if NO)
+- Open questions for user: [list]
+```
+
+---
+
+### PHASE 1: Core DSP Infrastructure (5-8 hours)
+
+**Goal**: Build oversampler, lookahead, and basic envelope followers. This is the foundation.
+
+**Deliverables**:
+
+1. **`oversampler.rs`** — Production-quality polyphase FIR
+   - Use the coefficients from `filter_coefficients.rs` (generated in Phase 0)
+   - Support all factors: 1x, 2x, 4x, 8x, 16x, 32x
+   - Block-based API: `upsample(&input, &mut output)`
+   - Verify via unit test: impulse response, frequency response (THD at 1kHz should be below -120dB), round-trip accuracy
+   - **SIMD optimization** where possible (use `std::simd` or fallback to scalar)
+
+2. **`lookahead.rs`** — Fixed-capacity lookahead
+   - Pre-allocated to max lookahead size
+   - O(1) peak query via monotonic deque
+   - Runtime-adjustable lookahead without reallocation
+   - Unit tests: delay accuracy, peak tracking correctness
+
+3. **`true_peak.rs`** — ITU-R BS.1770-4 true peak detector
+   - Dedicated 4x oversampler (always active)
+   - Unit test against published BS.1770 test signals (acquire these from ITU)
+
+4. **`detectors.rs`** — All 4 envelope followers
+   - Standard envelope follower (shared implementation)
+   - Parallel bank combining via `min()`
+   - Adaptive release with crest-factor logic
+   - Unit tests: attack/release time constants verified within 10% of spec
+
+5. **`metering.rs`** — Full BS.1770 metering
+   - K-weighting filter (BS.1770 spec)
+   - Gated loudness computation (integrated)
+   - Short-term and momentary windows
+   - Correlation via running products
+   - Unit tests using EBU R128 test set
+
+6. **Integration test**: Render a 1kHz sine at -12dBFS through the whole chain, verify output is correct amplitude and phase.
+
+**Phase 1 gate criteria**:
+- [ ] All unit tests pass
+- [ ] Oversampler frequency response measured and documented (plot saved as PNG via Python)
+- [ ] True peak accuracy verified against BS.1770 test signals (within 0.1dB)
+- [ ] Zero allocations in process path (verified via `assert_process_allocs` feature)
+- [ ] `cargo bench` produces baseline numbers
+
+**Gate review output**:
+```markdown
+## Phase 1 Complete
+### Measurements
+- Oversampler frequency response: [attach/describe]
+- THD at 1kHz, -1dBFS: X dB
+- True peak accuracy: X dB worst case
+- CPU per instance at 48kHz: X%
+
+### Tests: [pass/fail counts]
+### Next phase ready: YES / NO
+```
+
+---
+
+### PHASE 2: Signal Processing Chain (6-10 hours)
+
+**Goal**: All remaining DSP modules, plus integration into a working plugin.
+
+**Deliverables**:
+
+1. **`character.rs`** — All 3 waveshaping modes with ADAA
+2. **`pre_emphasis.rs`** — Detector-path tilt filter
+3. **`classifier.rs`** — Event classifier (transient/sustained/LF dominance/stress)
+4. **`gain_computer.rs`** — All 4 styles (Transparent/Punchy/Aggressive/Safe)
+5. **`stereo_link.rs`** — Dual-stage linking (transient + release coefficients)
+6. **`routing.rs`** — Normal/Delta/Unity Gain/Bypass modes (latency-matched)
+7. **`dither.rs`** — TPDF + 9th-order noise shaper
+8. **`lib.rs`** — Full integration of all modules into the plugin
+
+**Integration requirements**:
+- The full signal flow described in the Architecture section must be implemented
+- All parameters accessible via nih-plug's parameter system
+- Host latency reporting correct (lookahead + oversampler group delay)
+- Parameter changes must be smoothed (no clicks)
+- ALL modules must be allocation-free in process()
+
+**Phase 2 gate criteria**:
+- [ ] Plugin loads in REAPER and produces expected output
+- [ ] All 4 styles produce measurably different results (documented)
+- [ ] Delta mode correctly shows difference between input and output
+- [ ] Unity Gain mode matches loudness within 0.1dB
+- [ ] Bypass is latency-matched (no click on toggle)
+- [ ] ALL tests still pass, including new integration tests
+
+---
+
+### PHASE 3: Measurement-Based Validation (4-6 hours)
+
+**Goal**: Build the measurement infrastructure that proves quality.
+
+**Deliverables**:
+
+1. **CLI tool** (`bin/limiter_render.rs`): Renders WAV files through the limiter with configurable settings. Reads WAV from disk, processes, writes output WAV. No DAW needed.
+
+2. **`bin/measure.rs`**: Automated measurement suite. Given the rendered WAV:
+   - THD+N at multiple frequencies
+   - ISP accuracy
+   - Frequency response
+   - Dynamic response to square-wave onsets
+   - Outputs a report in Markdown + CSV format
+
+3. **Test corpus**: Collect (or generate via Python) a corpus of reference signals:
+   - Sine sweeps (20Hz to 20kHz, -6dBFS)
+   - Pink noise (different crest factors)
+   - Impulses (for step response)
+   - BS.1770 true-peak test signals
+   - Optional: 3-5 royalty-free music samples (different genres)
+
+4. **Regression suite**: `cargo test` expanded to automatically render each test signal, measure it, and compare to expected baselines. Fails if any regression exceeds tolerance.
+
+5. **Python analysis scripts** (`scripts/`):
+   - Plot frequency response
+   - Plot GR trace over time
+   - Plot spectrograms (before/after)
+   - Generate report PDF
+
+**Phase 3 gate criteria**:
+- [ ] CLI tool renders test corpus without errors
+- [ ] Automated measurement report shows: THD+N < -90dB under nominal conditions, ISP accuracy < 0.1dB, flat frequency response (±0.1dB) 20Hz-20kHz  
+- [ ] Regression suite passes
+- [ ] Python plots generated without errors
+- [ ] Measurement report committed to `docs/measurements/` directory
+
+---
+
+### PHASE 4: Reference-Based Validation (4-8 hours — requires user collaboration)
+
+**Goal**: Compare against industry references (Pro-L 2, Ozone, Limitless) using null tests.
+
+**Deliverables**:
+
+1. **Null test infrastructure** (`scripts/null_test.py`):
+   - Takes two WAV files (our limiter output, competitor output at same settings)
+   - Aligns them (cross-correlation for sample alignment, accounts for latency)
+   - Computes null: `diff = A - B`
+   - Reports null depth in dB, spectrograph of difference, RMS of difference
+
+2. **Comparison protocol document** (`docs/comparison_protocol.md`):
+   - How to set up identical renders in Pro-L 2, Ozone, Limitless
+   - Which settings map to which in our plugin
+   - What metrics to capture
+   - Expected tolerances (our limiter is NOT expected to null — that would be copying. We expect characteristic differences.)
+
+3. **Reference renders** (user supplies): User (David) renders 5-10 mixes through Pro-L 2 at identical settings. Our CLI tool renders the same mixes. Null tests are computed.
+
+4. **Comparison report**: 
+   - Metric-by-metric comparison (LUFS achieved, TP achieved, distortion, transient preservation)
+   - Subjective notes from David (our mastering engineer)
+   - Identification of areas where our limiter is competitive, and where it falls short
+
+**Phase 4 gate criteria** (user-driven):
+- [ ] Null test infrastructure works on synthetic signals (round-trip nulls to -200dB)
+- [ ] Reference comparison report completed
+- [ ] User (David) subjectively evaluates: "This is a professional-grade limiter" — Y/N
+- [ ] Identified improvement areas documented in `TODO_V2.md`
+
+---
+
+### PHASE 5: Human-in-the-Loop Tuning (ongoing, open-ended)
+
+**Goal**: Musical tuning by ear. This cannot be automated.
+
+**Deliverables**:
+
+1. **Preset tuning**: Based on David's A/B testing, tune the default values for:
+   - Per-style default attack/release times
+   - Character amount curves
+   - Classifier thresholds
+   - Any magic numbers in the code
+
+2. **Taste documentation**: For each style, write `docs/styles/STYLE_NAME.md`:
+   - When to use this style
+   - Expected tonal character
+   - Known limitations
+
+3. **Edge case handling**: Based on David finding weird behavior:
+   - Very sparse content (classical piano)
+   - Very dense content (modern EDM)
+   - Hard-panned stereo content
+   - Sub-heavy content (hip-hop, dubstep)
+   - Transient-heavy content (jazz drums, acoustic guitar)
+
+Each edge case may produce a bug report + fix + regression test added.
+
+**Phase 5 gate criteria**:
+- [ ] David approves the plugin as "ready for mastering work"
+- [ ] All discovered edge cases have regression tests
+- [ ] CHANGELOG updated with all tuning decisions
+
+---
+
+## 🛡 Non-Negotiable Rules
+
+These apply to **every phase**. Violations are bugs regardless of whether tests pass.
+
+### Real-Time Safety
+1. **ZERO allocations in `process()`**. No `Vec::new()`, no `Box::new()`, no `String::new()`, no `format!()`.
+2. Use `assert_process_allocs` feature of nih-plug — it will panic in debug builds if allocation occurs.
+3. Pre-allocate all buffers in `initialize()`.
+4. Use fixed-size arrays or `ArrayVec` where size is bounded.
+5. No locks on audio thread. Use lock-free (crossbeam queues, atomics) for UI communication.
+
+### Code Quality
+1. **Every public item documented** with `///` doc comments.
+2. **Every algorithm cited**. If it's from a paper, include the paper reference. If it's custom, explain the derivation.
+3. **No `unwrap()` in production paths**. Use `expect("reason")` at minimum, proper error handling preferred.
+4. **Consistent naming**: snake_case for functions/variables, PascalCase for types, SCREAMING_CASE for consts.
+5. **Comments in English only**. Developer thinks in Hebrew but codebase is English.
+
+### Testing Discipline
+1. **Every DSP module has unit tests**. Minimum: boundary conditions, known-good values, round-trip identity.
+2. **Every phase has integration tests**. These run the full chain on test signals.
+3. **`cargo test` must always pass**. If a test fails, fix it before moving on.
+4. **It is unacceptable to remove or edit tests** because they're failing. If a test is genuinely wrong, discuss with user first.
+
+### Honesty Principles
+1. **Do not fake measurements**. If you claim "-90dB THD+N", it must be actually measured.
+2. **Do not overstate readiness**. If a phase gate is not met, say so.
+3. **Do not invent algorithms**. All DSP must be derivable from published work or clearly labeled as custom with full derivation.
+4. **Do not skip phases**. If tempted to jump ahead to something more interesting, resist.
+
+### Scope Discipline
+1. **No GUI in V1**. The user has explicitly said V1 is DSP-only.
+2. **No new features mid-phase**. If you identify improvements, add to `TODO_V2.md`.
+3. **No premature optimization**. Get it right first, benchmark, then optimize.
+4. **No "cleanup refactors" unprompted**. If existing code is poor, note it in the phase report but don't fix unprompted.
+
+---
+
+## 🎁 What Claude Code Should Deliver Between Phases
+
+After each phase, create:
+
+1. **`docs/phases/phase_N_report.md`**: Summary of what was built, metrics achieved, gate criteria status
+2. **Updated `CHANGELOG.md`**: User-visible changes
+3. **Updated `TODO_V2.md`**: Deferred items
+4. **Git commit**: All changes committed with meaningful message following convention: `phase(N): brief summary`
+
+Before starting the next phase, WAIT for user confirmation. The user should review the phase report, check the code, optionally run tests, and say "proceed to phase N+1".
+
+---
+
+## 📚 Required Reading (for Claude Code)
+
+Before starting, Claude Code should internalize:
+1. **nih-plug documentation**: https://github.com/robbert-vdh/nih-plug (especially real-time safety guidelines)
+2. **ITU-R BS.1770-4** (loudness measurement standard)
+3. **Parker, Zavalishin, Le Bivic (2016)** — ADAA paper
+4. **FabFilter Pro-L 2 manual** (publicly available online) — for UX patterns
+5. **Existing code** in the repository (the 2000-line skeleton from earlier iteration) — as reference, but feel free to rewrite if there's a better approach
+
+---
+
+## 🚀 Getting Started
+
+The developer (David) will say something like "start phase 0" or "begin".
+
+Claude Code should:
+1. Acknowledge the scope and phases
+2. Confirm understanding of non-negotiable rules
+3. Begin Phase 0
+4. Stop at the phase gate and produce a report
+
+**DO NOT attempt to implement all phases in one session**. The scope is too large. Work phase-by-phase with explicit human review between phases.
+
+---
+
+## 💬 Communication Protocol
+
+Claude Code should:
+- **Ask when unclear**. If something in the spec is ambiguous, ASK BEFORE CODING.
+- **Report progress verbosely in reports, concisely during work**.
+- **Flag concerns early**. If an approach isn't working, say so. Don't silently substitute a worse approach.
+- **Celebrate milestones**. When a phase is complete and tests pass, clearly state it.
+
+The developer is a professional who appreciates directness. Don't pad. Don't hedge unnecessarily. Say what you built, say what works, say what doesn't.
+
+---
+
+## ⚡ Final Note
+
+This prompt specifies a **multi-month project** at industry-standard quality. The developer has committed to doing it right, not fast. Honor that commitment.
+
+The goal is not just to build a limiter. The goal is to build **a limiter that David can use on paying mastering work** and be proud of. Every decision — architectural, algorithmic, testing — should serve that goal.
+
+**Quality over velocity. Always.**
+
+
+# Hybrid Mastering Limiter — UI Implementation Prompt (V2)
+
+## ⚠ How To Use This Prompt
+
+This is the **V2 UI prompt** for the Hybrid Mastering Limiter project.
+The DSP engine (V1) is already built and tested per the master DSP prompt.
+This prompt covers **UI only** using nih_plug_vizia.
+
+**Prerequisites before starting:**
+- V1 DSP prompt completed and all Phase gates passed
+- `cargo test` passes on the DSP codebase
+- The following are confirmed working: metering atomics, triple-buffer data
+  transfer, GR trace history, LUFS output, spectrum data pipeline
+- Developer (David) has reviewed V1 output and approved it as the foundation
+
+**Tool recommendation:** Claude Code (autonomous, full-phase work).
+Stop at each phase gate and wait for explicit user approval.
+
+**Critical rule:** UI must NEVER touch the audio thread.
+Every visual element reads from pre-computed atomics or lock-free buffers
+written by the DSP engine. If you find yourself calling any DSP function
+from a UI event handler or draw call, that is a bug.
+
+---
+
+## 🎯 Project Context
+
+### Who is this for
+David — professional mastering engineer, 20+ years experience, Israel.
+He uses Pro-L 2 daily and knows exactly what a professional limiter UI
+should feel and behave like. The bar is: a mastering engineer who has never
+heard of this plugin picks it up and within 30 seconds knows exactly what
+every element means and how to use it.
+
+### What is being built
+A **single-window, GPU-rendered plugin UI** that matches the visual quality
+and workflow of FabFilter Pro-L 2, built in Rust with nih_plug_vizia and
+femtovg. The UI is not a clone — it has its own character — but the
+professional density, real-time responsiveness, and workflow efficiency
+must be at the same level.
+
+### Quality bar
+- 60fps rendering with no dropped frames during heavy limiting
+- All meters update at audio-accurate rate (not just 60fps visual smoothing)
+- Pixel-perfect rendering at all DPI scales (1x, 1.5x, 2x, 2.5x)
+- No visual glitches on parameter changes, bypass, or host transport start/stop
+- Plugin window resizable between defined size steps (small/medium/large)
+- All text legible at smallest window size
+
+### License constraint
+**Every library used must be free for commercial use.**
+Permitted licenses: MIT, Apache 2.0, BSD, MPL 2.0, ISC.
+GPL is NOT permitted (we are building a commercial product).
+Before adding any dependency, verify its license explicitly.
+
+---
+
+## 🏗 Architecture: Audio Thread → UI Thread
+
+This is the most important architectural decision.
+Get this wrong and the plugin will crash, glitch, or corrupt audio.
+
+```
+AUDIO THREAD (real-time, no blocking)
+─────────────────────────────────────
+DSP Engine writes to:
+  ├─ AtomicF32: gr_l, gr_r           (gain reduction, dB, updated per block)
+  ├─ AtomicF32: lufs_i, lufs_s, lufs_m, lra, tp_l, tp_r  (metering)
+  ├─ AtomicF32: correlation          (-1.0 to 1.0)
+  ├─ AtomicF32: crest_factor         (dB)
+  ├─ AtomicF32: input_peak_l/r       (dB)
+  ├─ triple_buffer: SpectrumData     (FFT magnitudes, 1024 bins)
+  └─ triple_buffer: GrHistory        (ring buffer of recent GR values)
+
+UI THREAD (60fps, reads only)
+──────────────────────────────
+vizia event loop reads all of the above
+Each widget independently reads its relevant source
+No widget writes back to the audio thread
+Parameter changes go through nih-plug's parameter system (already handles
+  thread safety)
+```
+
+### Data structures (must match DSP engine exactly)
+
+```rust
+// In src/ui/data.rs — shared between DSP and UI
+
+pub const SPECTRUM_BINS: usize = 1024;
+pub const GR_HISTORY_LEN: usize = 2048; // samples of GR history at ~60fps
+
+#[derive(Clone)]
+pub struct SpectrumData {
+    pub pre_magnitude_db: [f32; SPECTRUM_BINS],   // input spectrum
+    pub post_magnitude_db: [f32; SPECTRUM_BINS],  // output spectrum
+    pub sample_rate: f32,
+    pub timestamp: u64,
+}
+
+#[derive(Clone)]
+pub struct GrHistoryData {
+    pub gr_l: [f32; GR_HISTORY_LEN],  // dB, negative values
+    pub gr_r: [f32; GR_HISTORY_LEN],
+    pub write_pos: usize,
+}
+
+pub struct MeteringData {
+    pub gr_l: f32,
+    pub gr_r: f32,
+    pub lufs_i: f32,
+    pub lufs_s: f32,
+    pub lufs_m: f32,
+    pub lra: f32,
+    pub tp_l: f32,
+    pub tp_r: f32,
+    pub correlation: f32,
+    pub crest_factor: f32,
+    pub input_peak_l: f32,
+    pub input_peak_r: f32,
+}
+```
+
+---
+
+## 🎨 Visual Design Specification
+
+### Color System
+
+Define all colors as named constants in `src/ui/theme.rs`.
+No magic hex values anywhere else in the codebase.
+
+```rust
+// src/ui/theme.rs
+
+// Backgrounds
+pub const COLOR_BG_DARKEST:   [u8; 4] = [0x14, 0x14, 0x16, 0xFF]; // #141416
+pub const COLOR_BG_DARK:      [u8; 4] = [0x1C, 0x1C, 0x1F, 0xFF]; // #1C1C1F
+pub const COLOR_BG_MID:       [u8; 4] = [0x26, 0x26, 0x2A, 0xFF]; // #26262A
+pub const COLOR_BG_LIGHT:     [u8; 4] = [0x32, 0x32, 0x38, 0xFF]; // #323238
+
+// Borders
+pub const COLOR_BORDER_SUBTLE:[u8; 4] = [0x3A, 0x3A, 0x42, 0xFF]; // #3A3A42
+pub const COLOR_BORDER_ACTIVE:[u8; 4] = [0x5A, 0x5A, 0x6A, 0xFF]; // #5A5A6A
+
+// Accent — brand color, used for knob rings, active states, spectrum line
+pub const COLOR_ACCENT:       [u8; 4] = [0x4A, 0x9E, 0xFF, 0xFF]; // #4A9EFF
+pub const COLOR_ACCENT_DIM:   [u8; 4] = [0x4A, 0x9E, 0xFF, 0x40]; // 25% alpha
+
+// GR gradient (green → yellow → orange → red)
+pub const COLOR_GR_LOW:       [u8; 4] = [0x00, 0xC8, 0x64, 0xFF]; // #00C864
+pub const COLOR_GR_MID:       [u8; 4] = [0xFF, 0xA5, 0x00, 0xFF]; // #FFA500
+pub const COLOR_GR_HIGH:      [u8; 4] = [0xFF, 0x32, 0x32, 0xFF]; // #FF3232
+
+// Text
+pub const COLOR_TEXT_PRIMARY: [u8; 4] = [0xE8, 0xE8, 0xEE, 0xFF]; // #E8E8EE
+pub const COLOR_TEXT_SECONDARY:[u8; 4]= [0x88, 0x88, 0x99, 0xFF]; // #888899
+pub const COLOR_TEXT_DIM:     [u8; 4] = [0x55, 0x55, 0x66, 0xFF]; // #555566
+
+// Spectrum
+pub const COLOR_SPECTRUM_PRE: [u8; 4] = [0x4A, 0x9E, 0xFF, 0x60]; // pre-limit fill
+pub const COLOR_SPECTRUM_POST:[u8; 4] = [0x4A, 0x9E, 0xFF, 0xA0]; // post-limit fill
+pub const COLOR_SPECTRUM_LINE:[u8; 4] = [0x4A, 0x9E, 0xFF, 0xFF]; // top edge line
+```
+
+### Typography
+
+Use a single monospaced font for all numeric readouts (meters, dB values).
+Use a humanist sans for labels and button text.
+
+```rust
+// Embed fonts directly in the binary — no runtime font loading
+// Font files must be Apache 2.0 or MIT licensed:
+//   - "JetBrains Mono" (Apache 2.0) for numeric readouts
+//   - "Inter" (SIL Open Font License) for labels
+// Both are free for commercial use.
+
+// Embed via include_bytes!() in theme.rs
+pub static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+pub static FONT_SANS: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+pub static FONT_SANS_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
+```
+
+Font sizes:
+- Large numeric readout (LUFS value): 22px mono
+- Medium numeric readout (dB values): 14px mono
+- Label text: 11px sans medium
+- Secondary label / unit: 10px sans regular
+
+### Window Sizes
+
+Three preset sizes, user can cycle between them:
+
+| Size | Dimensions | Use case |
+|------|-----------|----------|
+| Small | 560 × 260 | Multiple instances, secondary monitor |
+| Medium | 840 × 390 | Default — daily mastering work |
+| Large | 1120 × 520 | Detail work, large monitors |
+
+All layouts are the same proportionally — just scaled.
+Implement as a scale factor (1.0 / 1.5 / 2.0) applied to the medium layout.
+
+---
+
+## 📐 Layout Specification
+
+### Overall Structure (Medium size: 840 × 390)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ HEADER BAR (840 × 36px)                                                     │
+│ [Logo/Name]  [Style selector]  [Oversampling]  [Dither]  [Size]  [⚙ About] │
+├──────────────────────────────────────┬──────────────────────────────────────┤
+│ DISPLAY AREA (560 × 240px)           │ CONTROLS (280 × 240px)               │
+│                                      │                                       │
+│  ┌─────────────────────────────────┐ │  [Threshold]  [Ceiling]              │
+│  │                                 │ │  [Input Gain] [Output Gain]          │
+│  │   SPECTRUM ANALYZER             │ │                                       │
+│  │   (pre=dim fill, post=bright)   │ │  [Lookahead]  [Release]              │
+│  │   GR trace overlaid at bottom   │ │  [Rel. Mode]  [Character]            │
+│  │                                 │ │                                       │
+│  └─────────────────────────────────┘ │  [Trans. Link][Release Link]         │
+│                                      │  [Char. Amt]  [Style]                │
+├──────────────────────────────────────┴──────────────────────────────────────┤
+│ METER BAR (840 × 110px)                                                     │
+│                                                                             │
+│  [GR L]  [GR R]  │  LUFS-M  LUFS-S  LUFS-I  LRA  │  TP-L  TP-R  │  CORR  │
+│                  │                                  │               │        │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Header Bar (36px)
+
+Left to right:
+- Plugin name "Hybrid Limiter" — 13px sans medium, accent color
+- Style selector: segmented control with 4 options [Transparent | Punchy | Aggressive | Safe]
+- Oversampling dropdown: [1x | 2x | 4x | 8x | 16x | Adaptive]
+- Dither toggle: [Off | TPDF | TPDF+NS]
+- Window size cycle button: [S | M | L]
+- About button: small gear or info icon, opens overlay
+
+### Display Area — Spectrum + GR Trace (560 × 240px)
+
+This is the main visual centerpiece. Three overlapping layers:
+
+**Layer 1 (bottom): Pre-limiting spectrum fill**
+- FFT magnitudes of input signal
+- Dim accent fill: `COLOR_SPECTRUM_PRE`
+- Frequency range: 20Hz to 20kHz, logarithmic X axis
+- Amplitude range: -90dB to 0dB, linear Y axis
+- Smoothing: exponential moving average with tau = 80ms (ballistic smoothing)
+- Bin count: 1024 FFT, displayed as smooth bezier path through peaks
+
+**Layer 2 (middle): Post-limiting spectrum fill**
+- FFT magnitudes of output signal
+- Brighter accent fill: `COLOR_SPECTRUM_POST`
+- Same axes as pre-limiting
+- The "difference" between pre and post is visually obvious
+- Top edge rendered as bright line: `COLOR_SPECTRUM_LINE`, 1.5px
+
+**Layer 3 (top): GR history trace**
+- Located in bottom 25% of display area
+- Shows gain reduction over time (last ~3 seconds at display rate)
+- Separate L and R traces if they differ, otherwise single trace
+- Color: GR gradient (green for small GR, red for heavy GR)
+- Filled area from trace down to bottom edge
+- Thin bright line at trace top
+- Y axis: 0dB at top, -30dB at bottom (auto-scale if needed)
+
+**Grid lines:**
+- Vertical: at 50Hz, 100Hz, 200Hz, 500Hz, 1kHz, 2kHz, 5kHz, 10kHz, 20kHz
+- Horizontal: at -12, -24, -36, -48, -60 dB
+- Color: `COLOR_BG_LIGHT` (very subtle, does not compete with signal)
+- Frequency labels: bottom edge, 10px sans, `COLOR_TEXT_DIM`
+- dB labels: left edge, 10px mono, `COLOR_TEXT_DIM`
+
+**Interaction:**
+- Hovering over spectrum shows frequency + magnitude tooltip
+- Click-drag on GR history area does nothing (read-only display)
+
+### Controls Area (280 × 240px)
+
+Divided into rows, each row contains 1-2 controls:
+
+```
+Row 1: [Threshold knob + readout]  [Ceiling knob + readout]
+Row 2: [Input Gain knob + readout] [Output Gain knob + readout]
+────────────────────────────────────────────────────────
+Row 3: [Lookahead knob + readout]  [Release knob + readout]
+Row 4: [Release Mode selector]     [Character selector]
+────────────────────────────────────────────────────────
+Row 5: [Transient Link knob]       [Release Link knob]
+Row 6: [Character Amount knob]     [Routing mode selector]
+```
+
+**Knob design:**
+- Arc-style knob (not a rotating dial)
+- Track arc: `COLOR_BG_LIGHT`
+- Filled arc (value indicator): `COLOR_ACCENT`
+- Center dot or line indicator
+- Value readout below knob: 14px mono, `COLOR_TEXT_PRIMARY`
+- Label above knob: 10px sans, `COLOR_TEXT_SECONDARY`
+- Double-click to type value
+- Scroll wheel adjusts value
+- Ctrl+drag for fine adjustment
+
+**Selectors (segmented controls):**
+- Rounded rectangle buttons in a row
+- Inactive: `COLOR_BG_MID` fill, `COLOR_BORDER_SUBTLE` border
+- Active: `COLOR_ACCENT` 15% fill, `COLOR_ACCENT` border, text bright
+- Height: 22px
+
+**Special: Routing Mode selector** (bottom right of controls)
+Four modes: [Normal | Delta | Unity | Bypass]
+- In Delta mode: entire plugin border glows dim orange (visual warning)
+- In Bypass mode: entire display area dims to 40% opacity
+- In Unity mode: small indicator lamp shows active
+
+### Meter Bar (840 × 110px)
+
+Divided into four sections:
+
+**Section 1: GR Meters (L + R) — leftmost 120px**
+
+Two vertical bar meters side by side, labeled L and R.
+- Range: 0dB (top) to -30dB (bottom)
+- Tick marks at 0, -3, -6, -12, -18, -24dB
+- Bar color: gradient — `COLOR_GR_LOW` at top → `COLOR_GR_MID` → `COLOR_GR_HIGH`
+- Peak hold indicator: bright horizontal line, holds 2 seconds then falls
+- Numeric peak readout above bar: 14px mono
+- Ballistic: attack 0ms (instant), release 300ms visual fallback
+
+**Section 2: LUFS Meters — center 400px**
+
+Four adjacent bar meters: LUFS-M, LUFS-S, LUFS-I, LRA
+
+- LUFS-M range: -60 to 0 LUFS, ballistic attack 50ms, release 400ms
+- LUFS-S range: -60 to 0 LUFS, ballistic attack 200ms, release 1s
+- LUFS-I range: -60 to 0 LUFS, slowly updating integrated value
+- LRA: special display — two horizontal lines showing loud/quiet range
+
+Each meter has:
+- Bar fill: solid `COLOR_ACCENT` at 70% opacity
+- Target zone overlay: highlight band at -14 LUFS (streaming) and -9 LUFS (club)
+  Thin horizontal lines, `COLOR_TEXT_DIM`, labeled "ST" and "CL"
+- Numeric readout below bar: 14px mono
+- Label above: 10px sans
+
+**Section 3: True Peak — 160px**
+
+Two bar meters: TP-L and TP-R
+Range: -20dBTP to +3dBTP
+If value exceeds 0dBTP: bar turns `COLOR_GR_HIGH`, readout turns red
+Peak hold: 3 seconds
+Readout: 14px mono, highlights red if TP exceeded
+
+**Section 4: Correlation — rightmost 80px**
+
+Horizontal needle-style meter:
+- Range: -1 (left) to +1 (right)
+- Center (0) = out of phase
+- Right (1) = mono
+- Needle: bright line, color varies (green at +1, yellow at 0, red at -1)
+- Background arc or scale marks
+- Numeric readout: small, below
+
+Also here: small Crest Factor readout (dB, 2 decimal places).
+
+---
+
+## 🧩 Widget Implementation Plan
+
+Each widget is a standalone vizia View. Implement in this order:
+
+### Widget 1: KnobWidget
+**File**: `src/ui/widgets/knob.rs`
+
+The most-used widget — get this right first.
+
+Requirements:
+- Binds to a nih-plug FloatParam
+- Displays arc indicating value
+- Mouse drag (vertical) changes value
+- Ctrl+drag for 10x finer resolution
+- Double-click opens text entry
+- Scroll wheel adjusts (with modifier for fine)
+- Right-click → context menu: [Set to default | Enter value | Copy | Paste]
+- Label below, unit shown (e.g., "-3.2 dB")
+- Tooltip on hover with full parameter name
+
+Implementation notes:
+- Draw using femtovg canvas directly inside vizia's `draw()` method
+- Arc from `start_angle` to `end_angle` based on normalized value
+- Use femtovg's `arc()` primitive, NOT a pre-drawn image
+
+### Widget 2: VBarMeter
+**File**: `src/ui/widgets/vbar_meter.rs`
+
+Used for GR meters and TP meters.
+
+Requirements:
+- Reads from `Arc<AtomicF32>` — no nih-plug param binding
+- Configurable range (min_db, max_db)
+- Configurable tick marks
+- Gradient fill (color stops configurable)
+- Peak hold with configurable hold time and fall rate
+- All-in-one: bar + ticks + peak hold + numeric readout + label
+
+### Widget 3: SpectrumDisplay
+**File**: `src/ui/widgets/spectrum_display.rs`
+
+The most visually complex widget.
+
+Requirements:
+- Reads from `Arc<Mutex<triple_buffer::Output<SpectrumData>>>`
+- Renders pre-limit and post-limit spectrum as overlapping filled paths
+- Smooth bezier curve through spectrum bins (not jagged)
+- Logarithmic frequency axis
+- GR history trace in lower 25% of widget
+- Grid lines and axis labels
+- Tooltip on hover showing freq + magnitude
+- Efficient: reuses allocated path buffer, does not allocate on every frame
+
+Implementation detail for smooth spectrum curve:
+```rust
+// Convert FFT bins to log-scaled display coordinates
+// For each display pixel column, find the peak FFT bin in that freq range
+// This prevents aliasing in the log-mapped display
+fn bins_to_display_path(
+    magnitudes: &[f32],
+    sample_rate: f32,
+    width: f32,
+    height: f32,
+) -> Vec<(f32, f32)> {
+    let mut points = Vec::with_capacity(width as usize);
+    for px in 0..width as usize {
+        let freq = px_to_freq(px as f32, width, 20.0, 20000.0);
+        let bin = freq_to_bin(freq, sample_rate, magnitudes.len());
+        // peak-hold across the bin range for this pixel
+        let magnitude_db = magnitudes[bin];
+        let y = db_to_y(magnitude_db, -90.0, 0.0, height);
+        points.push((px as f32, y));
+    }
+    points
+}
+```
+
+### Widget 4: LufsDisplay
+**File**: `src/ui/widgets/lufs_display.rs`
+
+Four adjacent meters in one widget.
+
+Requirements:
+- LUFS-M, LUFS-S, LUFS-I, LRA as vertical bars
+- Streaming target line at -14 LUFS (labeled "ST")
+- Club/broadcast target line at -9 LUFS (labeled "CL")
+- Reset button for LUFS-I (resets integrated measurement)
+- Compact: all four meters in 400px width
+
+### Widget 5: CorrelationMeter
+**File**: `src/ui/widgets/correlation_meter.rs`
+
+Horizontal needle meter with numeric readout.
+
+### Widget 6: SegmentedSelector
+**File**: `src/ui/widgets/segmented_selector.rs`
+
+Used for Style, Release Mode, Character, Routing, Oversampling, Dither.
+
+Requirements:
+- N options in a row
+- Binds to EnumParam
+- Active option highlighted with accent color
+- Smooth color transition on change (50ms ease)
+
+### Widget 7: RoutingIndicator
+**File**: `src/ui/widgets/routing_indicator.rs`
+
+Visual indicator that changes the entire plugin's visual state:
+- Normal: no change
+- Delta: orange border around entire window
+- Unity: small "U" lamp glows in header
+- Bypass: display area at 40% opacity
+
+---
+
+## 📁 File Structure
+
+```
+src/
+├── lib.rs                    (existing DSP plugin, add UI editor here)
+├── ui/
+│   ├── mod.rs                (UI module root, exports HybridLimiterEditor)
+│   ├── editor.rs             (main editor struct, creates the vizia app)
+│   ├── data.rs               (SpectrumData, GrHistoryData, MeteringData structs)
+│   ├── theme.rs              (all colors, fonts, sizes as named constants)
+│   ├── layout.rs             (window sizes, section positions)
+│   └── widgets/
+│       ├── mod.rs
+│       ├── knob.rs
+│       ├── vbar_meter.rs
+│       ├── spectrum_display.rs
+│       ├── lufs_display.rs
+│       ├── correlation_meter.rs
+│       ├── segmented_selector.rs
+│       └── routing_indicator.rs
+assets/
+├── fonts/
+│   ├── JetBrainsMono-Regular.ttf   (Apache 2.0)
+│   └── Inter-Regular.ttf           (SIL OFL)
+│   └── Inter-Medium.ttf            (SIL OFL)
+```
+
+---
+
+## 📋 Phase Breakdown
+
+### PHASE UI-0: Setup & Theme System (2-3 hours)
+
+**Goal**: All infrastructure, no visible pixels yet.
+
+**Deliverables**:
+1. `assets/fonts/` — download and verify license of JetBrains Mono and Inter
+2. `src/ui/theme.rs` — all color constants, font embeds
+3. `src/ui/data.rs` — all shared data structures with doc comments
+4. `src/ui/layout.rs` — window size definitions, section rects for each size
+5. `src/ui/editor.rs` — empty vizia app that opens a black window of correct size
+6. `Cargo.toml` updated with vizia, femtovg, triple_buffer dependencies
+7. Plugin loads in REAPER and shows black window (empty but functional)
+
+**Gate criteria**:
+- [ ] `cargo check` passes
+- [ ] `cargo clippy` zero warnings
+- [ ] Plugin opens in REAPER showing black window at correct size
+- [ ] Window resizes correctly (S/M/L cycle with button)
+- [ ] All font files verified Apache 2.0 / SIL OFL (commercial OK)
+- [ ] All dependencies verified free-for-commercial
+
+---
+
+### PHASE UI-1: Control Widgets (4-6 hours)
+
+**Goal**: All parameter controls working and looking correct.
+
+**Deliverables**:
+1. `KnobWidget` — full implementation per spec above
+2. `SegmentedSelector` — full implementation
+3. Controls area populated with all knobs and selectors
+4. All parameters respond: moving a knob changes the DSP parameter
+5. Values display correctly with units
+6. Double-click text entry works
+7. Right-click context menu works (default, enter value, copy, paste)
+8. Keyboard: Tab navigates between controls, Enter confirms text entry
+
+**Gate criteria**:
+- [ ] Every DSP parameter has a corresponding UI control
+- [ ] Automation from DAW visually updates controls in real-time
+- [ ] Ctrl+drag fine adjustment works (10x finer)
+- [ ] Default values restore correctly on double-click → reset
+- [ ] All text renders correctly at S/M/L sizes (no overflow, no truncation)
+- [ ] No parameter has a "mystery value" (always shows current value)
+
+---
+
+### PHASE UI-2: Metering (4-5 hours)
+
+**Goal**: All meters working, reading from DSP engine data.
+
+**Deliverables**:
+1. `VBarMeter` — GR meters L+R working, gradient fill, peak hold
+2. `LufsDisplay` — LUFS-M/S/I + LRA, target lines, reset button
+3. `CorrelationMeter` — horizontal needle, color, numeric readout
+4. True peak meters with over-threshold warning (red)
+5. Crest factor readout
+6. All meters confirmed reading from DSP atomics (not dummy data)
+
+**Gate criteria**:
+- [ ] Feed a known signal (e.g., -6dBFS sine) and verify GR meter shows correct value
+- [ ] LUFS-I integrates correctly over 10 seconds (verify against reference measurement)
+- [ ] True peak over 0dBTP turns red
+- [ ] Correlation shows 1.0 for mono signal, ~0.0 for uncorrelated noise
+- [ ] Peak hold holds for 2 seconds then falls at correct rate
+- [ ] No meter shows stale data when playback stops (should show silence state)
+
+---
+
+### PHASE UI-3: Spectrum Display (5-8 hours)
+
+**Goal**: The centerpiece visual working at full quality.
+
+This is the hardest phase. Allocate time generously.
+
+**Deliverables**:
+1. `SpectrumDisplay` widget — full implementation
+2. Pre-limit and post-limit spectrum paths rendered correctly
+3. Logarithmic frequency axis with grid and labels
+4. dB amplitude axis with grid and labels
+5. GR history trace in bottom 25%, L+R, color-coded
+6. Hover tooltip showing frequency and magnitude
+7. Spectrum smoothing (exponential moving average)
+8. Performance: widget renders in under 2ms per frame on mid-range GPU
+
+**Gate criteria**:
+- [ ] Feed a 1kHz sine at -6dBFS: spectrum shows clear peak at 1kHz
+- [ ] Feed pink noise: spectrum shows approximately flat in log scale
+- [ ] Pre and post spectrum visually distinct during active limiting
+- [ ] GR trace shows correct gain reduction during limiting, zero at rest
+- [ ] Grid lines visible but not distracting
+- [ ] Tooltip shows correct frequency (within 1 Hz) and magnitude (within 0.5 dB)
+- [ ] No jitter or flicker at 60fps during heavy limiting
+- [ ] Profiling: widget draw() takes < 2ms (measure with std::time::Instant)
+
+---
+
+### PHASE UI-4: Routing Modes & Visual States (2-3 hours)
+
+**Goal**: All routing modes have correct visual feedback.
+
+**Deliverables**:
+1. `RoutingIndicator` widget
+2. Delta mode: orange border, "DELTA" label in header turns orange
+3. Bypass mode: display area dims to 40% opacity, "BYPASS" shown in header
+4. Unity mode: small indicator lamp in header glows
+5. Normal mode: no special indicator
+6. Mode change is smooth (100ms crossfade, no hard cut)
+
+**Gate criteria**:
+- [ ] Switching to Delta mode immediately produces visible orange border
+- [ ] Bypass mode visually communicates "plugin inactive" without ambiguity
+- [ ] Mode labels in header always show current mode
+- [ ] Switching modes does not cause audio artifacts (verify: null test before/after mode switch)
+
+---
+
+### PHASE UI-5: Polish & Cross-Platform (3-5 hours)
+
+**Goal**: Everything working at all sizes, on all platforms.
+
+**Deliverables**:
+1. HiDPI verified at 1x, 1.5x, 2x, 2.5x
+2. Small window size: all text readable, no overlap, no clipping
+3. Large window size: space used proportionally, not just stretched
+4. macOS: Metal rendering backend confirmed working
+5. Windows: OpenGL rendering confirmed working
+6. Host compatibility tested in: REAPER, Ableton Live (if available), Logic (Mac)
+7. All fonts render correctly on all platforms
+8. No visual glitches on plugin window open/close/resize
+9. About overlay implemented (version number, licenses, author)
+
+**Gate criteria**:
+- [ ] Screenshots at S/M/L at 1x and 2x DPI — all look correct
+- [ ] Opens in REAPER on Windows without errors
+- [ ] Opens in REAPER on macOS without errors (if Mac available)
+- [ ] No `unwrap()` panics during 1 hour of use in DAW
+- [ ] About overlay lists all library licenses (verifiable)
+
+---
+
+## 🛡 Non-Negotiable Rules for UI
+
+### Thread Safety
+1. UI widgets **never** call any DSP functions directly
+2. All metering data flows through AtomicF32 or triple_buffer — never through shared mutable state
+3. Parameter changes go through nih-plug's `set_normalized_value()` only
+4. If you add a mutex to the hot UI draw path, that is a bug — restructure
+
+### Real-Time Safety
+1. No file I/O on the audio thread
+2. No network calls anywhere in the plugin
+3. `triple_buffer` reads are the only blocking-ish operation in UI, and they are O(1)
+
+### Visual Quality
+1. No bitmaps for meters or spectrum — everything is vector/procedural
+2. No placeholder colors ("I'll fix the color later") — use theme constants from day one
+3. Every widget has a minimum size below which it refuses to render (avoids garbage at tiny sizes)
+4. Anti-aliasing on all curves and arcs (femtovg default, do not disable)
+
+### License Discipline
+1. Before adding any asset (font, icon, image): verify license, document in `LICENSES.md`
+2. `LICENSES.md` must list every third-party component with name, version, license, and URL
+3. If unsure about a license: do not add the asset, ask the user
+
+### Testing
+1. Every widget has a visual test: a standalone vizia app in `tests/visual/` that renders just that widget with synthetic data
+2. These are not automated (hard to automate visual tests) but they serve as manual regression tests
+3. When a visual bug is found and fixed, add a comment in the widget's test describing what was fixed
+
+---
+
+## 🔗 Integration With DSP Engine (V1)
+
+When connecting the UI to the existing DSP engine, follow this procedure:
+
+### Step 1: Add metering outputs to DSP engine
+In `lib.rs`, add fields to `HybridLimiter`:
+```rust
+// Add to HybridLimiter struct
+pub metering: Arc<MeteringAtomics>,
+pub spectrum_producer: triple_buffer::Input<SpectrumData>,
+pub gr_history_producer: triple_buffer::Input<GrHistoryData>,
+```
+
+### Step 2: Write metering data in process()
+At the end of each audio block in `process()`:
+```rust
+// These writes are cheap — atomic stores + non-blocking buffer write
+self.metering.gr_l.store(gr_db_l, Ordering::Relaxed);
+self.metering.gr_r.store(gr_db_r, Ordering::Relaxed);
+self.metering.lufs_m.store(current_lufs_m, Ordering::Relaxed);
+// ... etc
+
+// Spectrum: only update every N blocks (FFT is expensive)
+if self.spectrum_frame_counter % SPECTRUM_UPDATE_INTERVAL == 0 {
+    let data = self.compute_spectrum();
+    self.spectrum_producer.write(data);
+}
+```
+
+### Step 3: Pass data to UI in editor()
+```rust
+fn editor(/* ... */) -> Option<Box<dyn Editor>> {
+    let metering = self.metering.clone();
+    let spectrum_consumer = self.spectrum_consumer.clone();
+    let gr_history_consumer = self.gr_history_consumer.clone();
+
+    create_vizia_editor(
+        self.params.clone(),
+        metering,
+        spectrum_consumer,
+        gr_history_consumer,
+        |cx, params, metering, spectrum, gr_history| {
+            HybridLimiterUI::new(cx, params, metering, spectrum, gr_history)
+        }
+    )
+}
+```
+
+---
+
+## 📚 Reference Materials
+
+Before starting, review:
+1. **nih-plug vizia examples**: `https://github.com/robbert-vdh/nih-plug/tree/master/plugins` — especially `gain` and `spectral_compressor` for UI patterns
+2. **femtovg examples**: `https://github.com/femtovg/femtovg/tree/master/examples` — for canvas drawing patterns
+3. **FabFilter Pro-L 2 manual**: publicly available PDF — study the visual language and workflow
+4. **V1 DSP codebase**: understand what data is available from the metering module before building UI that reads it
+
+---
+
+## 💬 Communication Protocol
+
+Same as V1 prompt:
+- Stop at every phase gate
+- Produce a phase report
+- Ask when anything is ambiguous
+- Do not guess at design decisions — if the spec doesn't cover something, ask
+
+Additional for UI work:
+- After each phase, provide screenshots of the current state if possible
+- If a visual choice is unclear from the spec, describe what you plan to do before implementing
+
+---
+
+## ⚡ Final Note
+
+The UI is not decoration. For a professional mastering tool, the UI IS part
+of the quality. A mastering engineer who cannot trust their meters, who
+squints to read values, who gets confused about what mode they are in —
+that engineer will not use this plugin regardless of how good the DSP is.
+
+Build the UI with the same rigor as the DSP.
+Every pixel is intentional. Every readout is accurate. Every interaction is smooth.
+
+**The goal: David opens this plugin in a session and immediately feels
+at home, because it behaves exactly the way a professional tool should.**
+
+CLAUDE.md
+Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
+
+Tradeoff: These guidelines bias toward caution over speed. For trivial tasks, use judgment.
+
+1. Think Before Coding
+Don't assume. Don't hide confusion. Surface tradeoffs.
+
+Before implementing:
+
+State your assumptions explicitly. If uncertain, ask.
+If multiple interpretations exist, present them - don't pick silently.
+If a simpler approach exists, say so. Push back when warranted.
+If something is unclear, stop. Name what's confusing. Ask.
+2. Simplicity First
+Minimum code that solves the problem. Nothing speculative.
+
+No features beyond what was asked.
+No abstractions for single-use code.
+No "flexibility" or "configurability" that wasn't requested.
+No error handling for impossible scenarios.
+If you write 200 lines and it could be 50, rewrite it.
+Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
+
+3. Surgical Changes
+Touch only what you must. Clean up only your own mess.
+
+When editing existing code:
+
+Don't "improve" adjacent code, comments, or formatting.
+Don't refactor things that aren't broken.
+Match existing style, even if you'd do it differently.
+If you notice unrelated dead code, mention it - don't delete it.
+When your changes create orphans:
+
+Remove imports/variables/functions that YOUR changes made unused.
+Don't remove pre-existing dead code unless asked.
+The test: Every changed line should trace directly to the user's request.
+
+4. Goal-Driven Execution
+Define success criteria. Loop until verified.
+
+Transform tasks into verifiable goals:
+
+"Add validation" → "Write tests for invalid inputs, then make them pass"
+"Fix the bug" → "Write a test that reproduces it, then make it pass"
+"Refactor X" → "Ensure tests pass before and after"
+For multi-step tasks, state a brief plan:
+
+1. [Step] → verify: [check]
+2. [Step] → verify: [check]
+3. [Step] → verify: [check]
+Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+These guidelines are working if: fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
