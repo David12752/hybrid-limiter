@@ -9,14 +9,16 @@ mastering work.
 
 ## Status
 
-| Phase | Description                          | Status      |
-|-------|--------------------------------------|-------------|
-| 0     | Project infrastructure               | ✅ Complete |
-| 1     | Core DSP (oversampler, detectors)    | 🔜 Planned  |
-| 2     | Full signal chain                    | 🔜 Planned  |
-| 3     | Measurement & validation             | 🔜 Planned  |
-| 4     | Reference comparison                 | 🔜 Planned  |
-| 5     | Human-in-the-loop tuning             | 🔜 Planned  |
+| Phase | Description                          | Status                                          |
+|-------|--------------------------------------|-------------------------------------------------|
+| 0     | Project infrastructure               | ✅ Complete                                     |
+| 1     | Core DSP (oversampler, detectors)    | ✅ Complete                                     |
+| 2     | Full signal chain                    | ✅ Complete                                     |
+| 3     | Measurement & validation             | ✅ Complete                                     |
+| 4     | Reference comparison                 | 🟡 Tooling done, awaiting reference renders     |
+| 5     | Human-in-the-loop tuning             | 🟡 First round done (8/15 null tests at ≥60 dB) |
+
+Gate reports for each phase are in [`docs/phases/`](docs/phases/).
 
 ## Features (target V1)
 
